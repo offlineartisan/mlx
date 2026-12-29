@@ -84,6 +84,10 @@ inline const std::map<int, std::string_view> hadamard_matrices() {
 
 inline std::pair<int, int> decompose_hadamard(int n) {
   // n = m*2^k
+  if (n <= 0) {
+    throw std::invalid_argument(
+        "[hadamard] Only supports n = m*2^k where m in (1, 12, 20, 28).");
+  }
   int m = 1;
   if (!is_power_of_2(n)) {
     auto h_matrices = hadamard_matrices();
@@ -94,7 +98,7 @@ inline std::pair<int, int> decompose_hadamard(int n) {
         break;
       }
     }
-    if (m == 1) {
+    if (m == 1 || !is_power_of_2(n)) {
       throw std::invalid_argument(
           "[hadamard] Only supports n = m*2^k where m in (1, 12, 20, 28).");
     }

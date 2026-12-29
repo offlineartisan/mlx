@@ -3,11 +3,13 @@
 // Required for using M_PI_2 in MSVC.
 #define _USE_MATH_DEFINES
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <unordered_set>
 
 #include "doctest/doctest.h"
 
+#include "mlx/backend/common/hadamard.h"
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/mlx.h"
 #include "mlx/primitives.h"
@@ -4633,6 +4635,22 @@ TEST_CASE("test view") {
   CHECK(out.flags().row_contiguous);
   CHECK(array_equal(transpose(out), transpose(view(reshape(x, {2, 4}), int32)))
             .item<bool>());
+}
+
+TEST_CASE("test hadamard invalid sizes") {
+  for (int bad : {3, 5, 6, 10, 36, 60, 72, 84, 100, 108, 140, 240}) {
+    auto x = ones({bad}, float32);
+    CHECK_THROWS_AS(
+        eval(hadamard_transform(x, 1.0f, Device::cpu)), std::invalid_argument);
+  }
+  for (int bad : {0, -1, -12, std::numeric_limits<int>::min()}) {
+    CHECK_THROWS_AS(decompose_hadamard(bad), std::invalid_argument);
+  }
+  for (int good : {1, 2, 8, 12, 20, 24, 28, 40, 56, 1536, 2560, 3584}) {
+    auto [n, m] = decompose_hadamard(good);
+    CHECK(is_power_of_2(n));
+    CHECK_EQ(n * m, good);
+  }
 }
 
 TEST_CASE("test roll") {
