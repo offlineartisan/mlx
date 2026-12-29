@@ -5203,3 +5203,184 @@ TEST_CASE("test searchsorted with sorter") {
       searchsorted(a, v, "left", array({0, 1, 2}, int32)),
       std::invalid_argument);
 }
+
+TEST_CASE("test hadamard cpu") {
+  auto ref_wht_pow2 = [](std::vector<double>& v, int n) {
+    for (int h = 1; h < n; h <<= 1) {
+      for (int i = 0; i < n; i += h << 1) {
+        for (int k = 0; k < h; ++k) {
+          double x = v[i + k];
+          double y = v[i + k + h];
+          v[i + k] = x + y;
+          v[i + k + h] = x - y;
+        }
+      }
+    }
+  };
+
+  auto fill_inputs = [](int rows, int cols, uint32_t seed) {
+    std::vector<float> buf(size_t(rows) * cols);
+    uint32_t st = seed;
+    for (size_t i = 0; i < buf.size(); ++i) {
+      st = st * 1664525u + 1013904223u;
+      int v = int((st >> 16) & 0xFFu) - 128;
+      buf[i] = float(v) * 0.0625f;
+    }
+    return buf;
+  };
+
+  // Power-of-2 sizes spanning n=2, 4, 8, radix4/radix2, tile boundary 2048,
+  // and cross-tile 4096.
+  for (int n : {2, 4, 8, 16, 32, 64, 128, 1024, 2048, 4096}) {
+    int rows = (n >= 1024) ? 2 : 3;
+    auto in_buf = fill_inputs(rows, n, uint32_t(n) + 17u);
+    array x(in_buf.data(), {rows, n}, float32);
+    for (float scale : {1.0f, 0.25f, -0.375f}) {
+      auto y = hadamard_transform(x, scale, Device::cpu);
+      eval(y);
+      const float* yp = y.data<float>();
+      double max_err = 0.0;
+      for (int r = 0; r < rows; ++r) {
+        std::vector<double> ref(n);
+        for (int i = 0; i < n; ++i) {
+          ref[i] = double(in_buf[size_t(r) * n + i]);
+        }
+        ref_wht_pow2(ref, n);
+        for (int i = 0; i < n; ++i) {
+          double err = std::abs(double(yp[size_t(r) * n + i]) - ref[i] * scale);
+          max_err = std::max(max_err, err);
+        }
+      }
+      CHECK(max_err < 1e-4);
+    }
+
+    // Orthonormal involution H(H(x)) == x for m == 1.
+    auto y1 = hadamard_transform(x, std::nullopt, Device::cpu);
+    auto y2 = hadamard_transform(y1, std::nullopt, Device::cpu);
+    eval(y2);
+    CHECK(allclose(y2, x, 1e-4, 1e-4).item<bool>());
+  }
+
+  // Non-power-of-2 m in {12, 20, 28}: verify H_m orthogonality, row-0 signs,
+  // and Kronecker product H_m (x) H_n across n in {1, 2, 4, 8, 16, 128}.
+  const std::pair<int, std::string_view> m_row0[] = {
+      {12, "+-++++++++++"},
+      {20, "+----+----++--++-++-"},
+      {28, "+------++----++-+--+-+--++--"},
+  };
+  for (auto [m, row0] : m_row0) {
+    // Pass identity matrix columns through hadamard_transform to obtain H_m^T.
+    auto hm_t = hadamard_transform(eye(m, float32), 1.0f, Device::cpu);
+    eval(hm_t);
+    const float* hmt = hm_t.data<float>();
+    // H_m(row, col) == hm_t(col, row).
+    for (int col = 0; col < m; ++col) {
+      float expected = (row0[col] == '+') ? 1.0f : -1.0f;
+      CHECK_EQ(hmt[col * m + 0], expected);
+    }
+    auto gram = matmul(hm_t, transpose(hm_t), Device::cpu);
+    eval(gram);
+    CHECK(array_equal(gram, multiply(eye(m, float32), array(float(m))))
+              .item<bool>());
+
+    for (int n : {1, 2, 4, 8, 16, 128}) {
+      int width = m * n;
+      int rows = (width >= 1024) ? 2 : 3;
+      auto in_buf = fill_inputs(rows, width, uint32_t(width) + 91u);
+      array x(in_buf.data(), {rows, width}, float32);
+      for (float scale : {1.0f, -0.375f}) {
+        auto y = hadamard_transform(x, scale, Device::cpu);
+        eval(y);
+        const float* yp = y.data<float>();
+        double max_err = 0.0;
+        for (int r = 0; r < rows; ++r) {
+          std::vector<double> tmp(width);
+          for (int b = 0; b < m; ++b) {
+            std::vector<double> blk(n);
+            for (int i = 0; i < n; ++i) {
+              blk[i] = double(in_buf[size_t(r) * width + size_t(b) * n + i]);
+            }
+            ref_wht_pow2(blk, n);
+            for (int i = 0; i < n; ++i) {
+              tmp[size_t(b) * n + i] = blk[i];
+            }
+          }
+          for (int j = 0; j < m; ++j) {
+            for (int i = 0; i < n; ++i) {
+              double sum = 0.0;
+              for (int k = 0; k < m; ++k) {
+                sum += double(hmt[k * m + j]) * tmp[size_t(k) * n + i];
+              }
+              double err = std::abs(
+                  double(yp[size_t(r) * width + size_t(j) * n + i]) -
+                  sum * scale);
+              max_err = std::max(max_err, err);
+            }
+          }
+        }
+        CHECK(max_err < 1e-4);
+      }
+    }
+  }
+
+  // Non-contiguous slice and donatable vs non-donatable inputs.
+  {
+    auto raw = fill_inputs(6, 96, 777u);
+    array base(raw.data(), {6, 96}, float32);
+    auto strided = slice(base, {0, 0}, {6, 96}, {2, 1});
+    auto y_strided = hadamard_transform(strided, 0.25f, Device::cpu);
+    auto y_contig = hadamard_transform(
+        contiguous(strided, false, Device::cpu), 0.25f, Device::cpu);
+    auto y_donatable = hadamard_transform(
+        add(contiguous(strided, false, Device::cpu), array(0.0f), Device::cpu),
+        0.25f,
+        Device::cpu);
+    eval({y_strided, y_contig, y_donatable});
+    CHECK(array_equal(y_strided, y_contig).item<bool>());
+    CHECK(array_equal(y_donatable, y_contig).item<bool>());
+  }
+
+  // Float16 and bfloat16 accumulate in float32 and round once.
+  for (Dtype dt : {float16, bfloat16}) {
+    std::vector<float> cancel(24, 0.0f);
+    cancel[0] = 2048.0f;
+    cancel[1] = 1.0f;
+    cancel[2] = 2048.0f;
+    auto x_cancel =
+        astype(array(cancel.data(), {24}, float32), dt, Device::cpu);
+    auto y_cancel = hadamard_transform(x_cancel, 1.0f, Device::cpu);
+    auto y_cancel_f32 = astype(y_cancel, float32, Device::cpu);
+    eval(y_cancel_f32);
+    CHECK_EQ(y_cancel_f32.data<float>()[0], 1.0f);
+
+    for (int width : {2, 4, 8, 16, 12, 20, 28, 96, 160, 224}) {
+      auto buf = fill_inputs(2, width, uint32_t(width) + 33u);
+      auto x_f32 = array(buf.data(), {2, width}, float32);
+      auto x_dt = astype(x_f32, dt, Device::cpu);
+      auto y_dt = hadamard_transform(x_dt, 0.25f, Device::cpu);
+      auto y_ref = astype(
+          hadamard_transform(
+              astype(x_dt, float32, Device::cpu), 0.25f, Device::cpu),
+          dt,
+          Device::cpu);
+      eval({y_dt, y_ref});
+      CHECK(array_equal(y_dt, y_ref).item<bool>());
+    }
+  }
+
+  // Signed-zero preservation for m == 1 and m > 1.
+  for (int width : {2, 4, 8, 12, 20, 28, 48, 96}) {
+    std::vector<float> neg_zeros(width, -0.0f);
+    auto x_nz = array(neg_zeros.data(), {width}, float32);
+    auto y = hadamard_transform(x_nz, 1.0f, Device::cpu);
+    eval(y);
+    const float* yp = y.data<float>();
+    for (int i = 0; i < width; ++i) {
+      CHECK_EQ(yp[i], 0.0f);
+    }
+    // For m == 1, index 0 sums all -0.0f -> -0.0f; for m > 1, sums start at
+    // +0.0f.
+    bool expected_neg = (width == 2 || width == 4 || width == 8);
+    CHECK_EQ(std::signbit(yp[0]), expected_neg);
+  }
+}
